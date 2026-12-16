@@ -108,11 +108,37 @@ A launch configuration supports the following arguments:
 |`playbook`|Y||The playbook to debug|
 |`args`|||Extra arguments for the `ansible-playbook` process|
 |`cwd`|||The working directory for the `ansible-playbook` process|
-|`env`|||Extra environment variables for the `ansible-playbook` process|
+|`env`|||Extra environment variables for the `ansible-playbook` process, a `null` value unsets the variable|
+|`envFile`|||Path to a file of environment variables for the `ansible-playbook` process, see [Environment File](#environment-file)|
 |`connectTimeout`||5.0|The timeout, in seconds, to wait for the process to connect|
 |`pathMappings`|||List of path mappings, see [Path Mappings](./remote_debugging.md#path-mappings)|
 |`logFile`|||The path to file to log the debug code.|
 |`logLevel`||info|The logging level, can be `info`, `debug`, `warning`, `error`.|
+
+### Environment File
+The `envFile` option is provided by the [vscode-ansibug](https://github.com/jborean93/vscode-ansibug) VSCode extension and not `ansibug` itself.
+The extension reads the file and merges it into `env` before starting the debug session, other clients need to set the environment variables through `env` instead.
+
+A relative path is resolved from the workspace folder and the file is read after the `preLaunchTask` has run, so a task can be used to generate it dynamically.
+When an environment value appears in both the `envFile` and `env` entry, the value in `env` takes precedence over the file or existing environment.
+
+```json
+{
+    "name": "Ansibug: Launch with envFile",
+    "type": "ansible",
+    "request": "launch",
+    "playbook": "${file}",
+    "preLaunchTask": "generate-env",
+    "envFile": "${workspaceFolder}/ansible.env.json"
+}
+```
+
+The file format is chosen by the file extension:
+
++ A `.json` file must be a JSON dictionary of string values, or `null` to unset the variable, and the values are used as is
++ Any other file uses the dotenv format of `KEY=value` lines with `${VAR}` substitution from earlier lines in the file and the VSCode environment
+
+See the [extension README](https://github.com/jborean93/vscode-ansibug#readme) for the full dotenv syntax.
 
 ## Attach
 The attach configuration is used to connect the debug client to an existing `ansible-playbook` process spawned by `ansibug`.
