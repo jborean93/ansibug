@@ -110,7 +110,8 @@ A launch configuration supports the following arguments:
 |`cwd`|||The working directory for the `ansible-playbook` process|
 |`env`|||Extra environment variables for the `ansible-playbook` process, a `null` value unsets the variable|
 |`envFile`|||Path to a file of environment variables for the `ansible-playbook` process, see [Environment File](#environment-file)|
-|`connectTimeout`||5.0|The timeout, in seconds, to wait for the process to connect|
+|`connectTimeout`||5.0|The timeout, in seconds, to wait for the client to start the launch process, once started there is no timeout for `ansible-playbook` to connect|
+|`launchPrefix`|||A command, and its arguments, to run the `ansible-playbook` process through, see [Launch Prefix](#launch-prefix)|
 |`pathMappings`|||List of path mappings, see [Path Mappings](./remote_debugging.md#path-mappings)|
 |`logFile`|||The path to file to log the debug code.|
 |`logLevel`||info|The logging level, can be `info`, `debug`, `warning`, `error`.|
@@ -139,6 +140,30 @@ The file format is chosen by the file extension:
 + Any other file uses the dotenv format of `KEY=value` lines with `${VAR}` substitution from earlier lines in the file and the VSCode environment
 
 See the [extension README](https://github.com/jborean93/vscode-ansibug#readme) for the full dotenv syntax.
+
+### Launch Prefix
+The `launchPrefix` option is a command and its arguments as a list that the `ansible-playbook` process is run through.
+The Python command that runs `ansible-playbook` and its arguments are added to the end of the list so the prefix acts as a option that can be run before the playbook itself starts.
+It can be used for tools that set up the environment and then run a command, like `alai run --`, `uv run --`, or `direnv exec .`.
+
+```json
+{
+    "name": "Ansibug: Launch with alai",
+    "type": "ansible",
+    "request": "launch",
+    "playbook": "${file}",
+    "launchPrefix": ["alai", "run", "--"]
+}
+```
+
+The Python interpreter used is still the one running the debug adapter, the prefix command must run the command it is given and not replace it with another Python interpreter.
+The interpreter is chosen when the debug adapter starts, before the prefix runs, so it must already have `ansibug` and `ansible-core` installed.
+For a prefix like `uv run --` that syncs a virtual environment, run `uv sync` once to create the environment before debugging, the prefix then keeps it in sync on each launch.
+The prefix command can take as long as it needs to start `ansible-playbook`, like when it installs collections first or prompts for input.
+If the prefix command or `ansible-playbook` ends before it connects, the launch fails and the error is shown in the terminal.
+If it stops responding before it connects, stop the debug session or press `Ctrl+C` in the terminal.
+
+The `ansibug` VSCode extension has the `ansibug.launchPrefix` setting to set this for every launch configuration in a workspace, including the `Debug` code lens actions.
 
 ## Attach
 The attach configuration is used to connect the debug client to an existing `ansible-playbook` process spawned by `ansibug`.

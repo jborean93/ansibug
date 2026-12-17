@@ -19,6 +19,24 @@ sys.path.append(str(pathlib.Path(__file__).parent / "utils"))
 from dap_client import DAPClient
 from tls_info import CertFixture, generate_cert, serialize_cert
 
+_ANSIBLE_ENV = pytest.MonkeyPatch()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Ansible config from the environment running the tests, like
+    # ANSIBLE_CALLBACK_RESULT_FORMAT=yaml, changes the output the tests check.
+    # Every process the tests start inherits this environment, tests that need
+    # an Ansible setting set it themselves. This runs before Ansible is
+    # imported so it also applies to the tests that use it in process.
+    for name in [n for n in os.environ if n.startswith("ANSIBLE_")]:
+        _ANSIBLE_ENV.delenv(name)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    # Restores the environment when pytest is run in process, like with
+    # pytest.main().
+    _ANSIBLE_ENV.undo()
+
 
 @pytest.fixture(scope="function")
 def dap_client(

@@ -29,6 +29,9 @@ log = logging.getLogger(__name__)
 # before dropping it and waiting for another connection.
 SERVER_HANDSHAKE_TIMEOUT = 10.0
 
+# The most data read from a ServerMPQueue.recv_signal connection.
+SIGNAL_MAX_LENGTH = 64
+
 
 class MPProtocol:
     def on_msg_received(self, msg: ProtocolMessage) -> None:  # pyright: ignore[reportUnusedParameter]
@@ -311,6 +314,32 @@ class ServerMPQueue(MPQueue):
         self._socket = conn
 
         super().start()
+
+    def recv_signal(
+        self,
+        timeout: float = 0,
+    ) -> bytes:
+        """Accept a connection and read the signal it sends.
+
+        Each signal is a new connection that sends a few bytes and closes,
+        there is no handshake or messages. A timeout of 0 waits until a client
+        connects.
+
+        Args:
+            timeout: The timeout, in seconds, to wait for the connection.
+
+        Returns:
+            bytes: The signal data, empty if the client sent nothing.
+        """
+        conn = self._listener.accept(self._cancel_token, timeout=timeout)
+        try:
+            conn.settimeout(SERVER_HANDSHAKE_TIMEOUT)
+            # recv reads until the client closes the connection.
+            return conn.recv(SIGNAL_MAX_LENGTH, self._cancel_token)
+        except OSError:
+            return b""
+        finally:
+            conn.close()
 
     def stop(self) -> None:
         if self._uds_path:

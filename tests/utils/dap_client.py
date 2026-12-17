@@ -38,14 +38,8 @@ class DAPErrorResponse(Exception):
 
 
 def get_test_env() -> dict[str, str]:
-    env = os.environ | {"PYDEVD_DISABLE_FILE_VALIDATION": "1"}
-
-    # We don't want this var from the outside to interfer with our test
-    env.pop("ANSIBLE_CALLBACKS_ENABLED", None)
-    env.pop("ANSIBLE_COLLECTIONS_PATH", None)
-    env.pop("ANSIBLE_COLLECTIONS_PATHS", None)
-
-    return env
+    # Any ANSIBLE_* vars from outside the tests are removed in conftest.py.
+    return os.environ | {"PYDEVD_DISABLE_FILE_VALIDATION": "1"}
 
 
 def write_inventory(directory: pathlib.Path, count: int) -> pathlib.Path:
@@ -380,6 +374,7 @@ class DAPClient:
         do_not_launch: bool = False,
         expected_terminated: bool = False,
         wait_for_initialized: bool = True,
+        wait_for_launch: bool = True,
         check_request: collections.abc.Callable[[dap.RunInTerminalRequest], None] | None = None,
     ) -> AnsibleProcess:
         launch_args: dict[str, t.Any] = (launch_options or {}) | {"playbook": str(playbook)}
@@ -420,7 +415,10 @@ class DAPClient:
             self._ansible_procs.append(proc)
             self.send(dap.RunInTerminalResponse(request_seq=resp.seq, process_id=proc.pid))
 
-            if expected_terminated:
+            if not wait_for_launch:
+                return proc
+
+            elif expected_terminated:
                 err = self.wait_for_message(dap.ErrorResponse, timeout=connect_timeout)
                 assert err.command == dap.Command.LAUNCH
                 assert "ansible-playbook process ended before it connected" in (err.message or "")

@@ -301,6 +301,9 @@ class SocketCancellationToken:
         Returns:
             list[socket.socket]: The sockets that are ready.
         """
+        if self._cancelled:
+            raise CancelledError()
+
         wake_r, wake_w = socket.socketpair()
         with wake_r, wake_w, selectors.DefaultSelector() as selector:
             selector.register(wake_r, selectors.EVENT_READ)

@@ -12,6 +12,7 @@ import logging
 import os
 import pathlib
 import shlex
+import signal
 import sys
 import tempfile
 import threading
@@ -33,6 +34,53 @@ from ._socket_helper import CancelledError
 from ._tls import create_client_tls_context
 
 log = logging.getLogger(__name__)
+
+# Signals the launched process sends to the launch queue. Each is a new
+# connection that sends the signal and closes. The started signal is followed
+# by the launch script's PID.
+_LAUNCH_SCRIPT_STARTED = b"S"
+_LAUNCH_EXITED = b"X"
+
+
+def start_dap(
+    log_file: pathlib.Path | None = None,
+    log_level: LogLevel = "info",
+    temp_dir: pathlib.Path | None = None,
+) -> None:
+    if log_file:
+        configure_file_logging(log_file, log_level)
+
+    log.info("DAP starting")
+    try:
+        with DAServer(temp_dir) as da:
+            da.start()
+    except:
+        log.exception("Exception when running DA Server")
+        raise
+
+    log.info("DAP ending")
+
+
+def _wait_launch_signal(
+    launch_queue: ServerMPQueue,
+    expected: bytes,
+    timeout: float = 0,
+) -> bytes:
+    """Wait for the expected launch signal.
+
+    Returns:
+        bytes: The data sent after the signal byte.
+
+    Raises:
+        CancelledError: Another signal was received, like EXITED.
+        TimeoutError: The signal was not received in time.
+    """
+    signal_data = launch_queue.recv_signal(timeout=timeout)
+    if signal_data[:1] != expected:
+        log.debug("Received launch signal %r while waiting for %r", signal_data, expected)
+        raise CancelledError()
+
+    return signal_data[1:]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -140,8 +188,10 @@ class LaunchArguments:
         cwd: The working directory to launch ansible-playbook with.
         env: Extra environment variables to use when launching the process.
         console: The console type to use.
-        connect_timeout: The timeout in seconds to wait for the newly spawned
-            ansible-playbook process to connect back to the debug adapter.
+        connect_timeout: The timeout in seconds to wait for the client to start
+            the launch script.
+        launch_prefix: A command, and its arguments, to run the
+            ansible-playbook process through.
         path_mappings: A list of paths to map between a local and remote root.
         log_file: Path to a local file to log ansibug details to.
         log_level: The level of logging to use.
@@ -153,6 +203,7 @@ class LaunchArguments:
     env: dict[str, str | None]
     console: t.Literal["integrated", "external"]
     connect_timeout: float
+    launch_prefix: list[str]
     path_mappings: list[PathMapping]
     log_file: str | None
     log_level: LogLevel
@@ -174,6 +225,12 @@ class LaunchArguments:
         else:
             raise ValueError(f"Unknown console value '{console}' - expected integratedTerminal or externalTerminal.")
 
+        launch_prefix: t.Any = data.get("launchPrefix", [])
+        if not isinstance(launch_prefix, list) or not all(
+            isinstance(a, str) for a in t.cast(list[t.Any], launch_prefix)
+        ):
+            raise ValueError(f"Expected launchPrefix to be a list of strings but got {launch_prefix!r}.")
+
         path_mappings = []
         for mapping in data.get("pathMappings", []):
             path_mappings.append(
@@ -190,6 +247,7 @@ class LaunchArguments:
             env=data.get("env", {}),
             console=console_kind,
             connect_timeout=float(data.get("connectTimeout", 5.0)),
+            launch_prefix=t.cast(list[str], launch_prefix),
             path_mappings=path_mappings,
             log_file=data.get("logFile", None),
             log_level=data.get("logLevel", "info"),
@@ -203,25 +261,10 @@ class _RunInTerminalDetails:
     arguments: LaunchArguments
     launch_queue: ServerMPQueue
     launch_file: str
-
-
-def start_dap(
-    log_file: pathlib.Path | None = None,
-    log_level: LogLevel = "info",
-    temp_dir: pathlib.Path | None = None,
-) -> None:
-    if log_file:
-        configure_file_logging(log_file, log_level)
-
-    log.info("DAP starting")
-    try:
-        with DAServer(temp_dir) as da:
-            da.start()
-    except:
-        log.exception("Exception when running DA Server")
-        raise
-
-    log.info("DAP ending")
+    # Set once the launch script has started.
+    pid: int | None = None
+    # Set when the client stopped the launch before the debuggee connected.
+    cancel_message: str | None = None
 
 
 class DAProtocol(MPProtocol):
@@ -253,7 +296,8 @@ class DAServer:
 
         self._proto = DAProtocol(self)
         self._debuggee: MPQueue | None = None
-        self._launch_queue: MPQueue | None = None
+        # The launch waiting for the debuggee to connect.
+        self._launch: _RunInTerminalDetails | None = None
         self._incoming_requests: dict[int, dap.Request] = {}
         self._run_in_response_data: dict[int, _RunInTerminalDetails] = {}
         self._temp_dir = temp_dir
@@ -261,7 +305,8 @@ class DAServer:
         # The client's capabilities, some features must only be used if the
         # client supports them.
         self._client: dap.InitializeRequest | None = None
-        # Both the stdin thread and the debuggee recv thread write to the client.
+        # The stdin thread, launch wait thread, and debuggee recv thread all
+        # write to the client and change the connection state.
         self._send_lock = threading.Lock()
 
     def __enter__(self) -> DAServer:
@@ -310,6 +355,9 @@ class DAServer:
                     if self._debuggee:
                         self._send_disconnect(msg, self._debuggee)
 
+                    elif (launch := self._launch) and msg.terminate_debuggee is not False:
+                        self._terminate_launch(launch)
+
                 elif isinstance(msg, dap.Request) and self._debuggee:
                     try:
                         self._debuggee.send(msg)
@@ -342,7 +390,7 @@ class DAServer:
         with self._send_lock:
             pending = list(self._incoming_requests.values())
             self._incoming_requests.clear()
-            launch_queue, self._launch_queue = self._launch_queue, None
+            launch, self._launch = self._launch, None
             send_terminated = not self._terminated_sent
             self._terminated_sent = True
 
@@ -366,8 +414,10 @@ class DAServer:
             self._debuggee.stop()
             self._debuggee = None
 
-        if launch_queue:
-            launch_queue.stop()
+        if launch:
+            # Cancels the launch wait thread if it is still waiting.
+            launch.debuggee.stop()
+            launch.launch_queue.stop()
 
         if send_terminated:
             self.send_to_client(dap.TerminatedEvent())
@@ -541,18 +591,26 @@ class DAServer:
     def _(self, msg: dap.LaunchRequest) -> None:
         launch_args = LaunchArguments.from_json(msg.arguments)
 
-        self._debuggee = ServerMPQueue(
+        # This becomes self._debuggee once the launched process connects.
+        debuggee = ServerMPQueue(
             "uds://",
             proto=lambda: self._proto,
         )
+
+        # The launched process signals its progress by connecting to this queue
+        # and sending a signal, see _LAUNCH_SCRIPT_STARTED. We use a UDS
+        # because we can use select on it unlike files and connecting fails
+        # straight away if the DA server is gone.
+        launch_queue = ServerMPQueue("uds://", proto=MPProtocol)
 
         ansibug_args = [
             "-m",
             "ansibug",
             "connect",
             "--addr",
-            self._debuggee.address,
+            debuggee.address,
         ]
+
         if launch_args.log_file is not None:
             ansibug_args.extend(
                 [
@@ -563,47 +621,53 @@ class DAServer:
                 ]
             )
 
-        # This is used as an indicator to see whether the launched process has
-        # ended or not before it had a chance to connect to our real socket. We
-        # use a UDS because we can use select on it unlike files.
-        self._launch_queue = ServerMPQueue("uds://", proto=MPProtocol)
+        python = shlex.quote(sys.executable)
+        prefix = "".join(f"{shlex.quote(a)} " for a in launch_args.launch_prefix)
+        run_ansibug = f'{prefix}{python} {" ".join(shlex.quote(c) for c in ansibug_args)} "$@"'
 
         # A temp script is used that will clean itself up as well as signal
-        # our launch_queue that it has exited. This has 2 benefits, the user
-        # doesn't see the inner workings of ansibug and the
-        # RunInTerminalResponse has a way of detecting if the shell script or
-        # ansible failed or not before a timeout is hit.
-        launch_script = """#!/bin/sh
+        # our launch_queue when it starts and exits. The user doesn't see the
+        # inner workings of ansibug and the launch wait knows when the client
+        # has started the script, to stop it, and if it failed before
+        # connecting.
+        launch_script = f"""#!/bin/sh
 set -e
 
-cleanup () {{
-    SN="{sock_name}"
-    {python} -c "
+LAUNCH_SOCK='{base64.b64encode(launch_queue.address[6:].encode()).decode()}'
+NOTIFY_PY='
 import base64
 import socket
+import sys
 
-n = base64.b64decode('${{SN}}').decode()
+n = base64.b64decode(sys.argv[1]).decode()
 try:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.connect(n)
+        s.sendall(sys.argv[2].encode())
 except OSError:
     pass
-"
+'
+
+# Isolated so the launch environment, like PYTHONPATH, doesn't affect it.
+notify () {{
+    {python} -I -S -c "$NOTIFY_PY" "$LAUNCH_SOCK" "$1"
+}}
+
+cleanup () {{
+    notify {_LAUNCH_EXITED.decode()}
 }}
 
 # A signal exits through the EXIT trap so cleanup only runs once.
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 134' ABRT
 trap 'exit 143' TERM
 
 rm -f "$0"
-{python} {ansibug_args} "$@"
-""".format(
-            sock_name=base64.b64encode(self._launch_queue.address[6:].encode()).decode(),
-            python=shlex.quote(sys.executable),
-            ansibug_args=" ".join(shlex.quote(c) for c in ansibug_args),
-        )
+notify "{_LAUNCH_SCRIPT_STARTED.decode()}$$"
+{run_ansibug}
+"""
 
         launch_fd, launch_file = tempfile.mkstemp(prefix="ansibug-launch-", dir=self._temp_dir)
         with os.fdopen(launch_fd, mode="w") as launch_writer:
@@ -621,16 +685,18 @@ rm -f "$0"
                 kind=launch_args.console,
                 args=playbook_args,
                 title="Ansible Debug Console",
-                env=launch_args.env,
+                # VSCode runs the command through /usr/bin/env when env is
+                # set, even if it is empty.
+                env=launch_args.env or None,
             )
         )
         # The remaining work is done in the RunInTerminalResponse from the
         # client, this stores the data needed for that to work.
-        self._run_in_response_data[req_no] = _RunInTerminalDetails(
+        self._launch = self._run_in_response_data[req_no] = _RunInTerminalDetails(
             request=msg,
-            debuggee=self._debuggee,
+            debuggee=debuggee,
             arguments=launch_args,
-            launch_queue=self._launch_queue,
+            launch_queue=launch_queue,
             launch_file=launch_file,
         )
 
@@ -656,31 +722,106 @@ rm -f "$0"
     def _(self, msg: dap.RunInTerminalResponse) -> None:
         details = self._run_in_response_data.pop(msg.request_seq)
 
-        try:
-            details.debuggee.start(
-                timeout=details.arguments.connect_timeout,
-                cancel_queue=details.launch_queue,
+        # The wait is done in a thread so the client can still stop the
+        # launch, the process can take any amount of time to connect.
+        threading.Thread(
+            target=self._wait_for_launch,
+            args=(details,),
+            name="DAServer launch wait",
+        ).start()
+
+    @_process_msg.register
+    def _(self, msg: dap.TerminateRequest) -> None:
+        # The debuggee handles this once connected, this is only called before.
+        if launch := self._launch:
+            self._terminate_launch(launch)
+            self.send_to_client(dap.TerminateResponse(request_seq=msg.seq))
+
+        else:
+            self.send_to_client(
+                dap.ErrorResponse(
+                    command=msg.command,
+                    request_seq=msg.seq,
+                    message="The terminate request needs a launched or attached playbook",
+                )
             )
 
+    def _wait_for_launch(
+        self,
+        details: _RunInTerminalDetails,
+    ) -> None:
+        """Waits for the launched process to connect back to the DA server.
+
+        The connectTimeout only applies to the client starting the launch
+        script. Once started the process, and any launchPrefix, can take as
+        long as it needs. The wait ends early when the script exits, or the
+        client stops the launch with a terminate or disconnect request.
+        """
+        error: str | None = None
+        try:
+            connect_timeout = details.arguments.connect_timeout
+            try:
+                pid = _wait_launch_signal(
+                    details.launch_queue,
+                    _LAUNCH_SCRIPT_STARTED,
+                    timeout=connect_timeout,
+                )
+            except TimeoutError:
+                error = f"The client did not start the ansible-playbook process within {connect_timeout} seconds"
+                raise
+
+            details.pid = int(pid) if pid.isdigit() else None
+            log.debug("Launch script %s has started, waiting for it to connect", details.pid)
+
+            # Any connection to the launch queue from here is the EXITED
+            # signal which cancels the wait.
+            details.debuggee.start(cancel_queue=details.launch_queue)
+
         except CancelledError:
-            log.debug("Launch cancel socket was connected, launched process has ended")
+            if details.cancel_message:
+                error = details.cancel_message
+            else:
+                log.debug("Launch cancel socket was connected, launched process has ended")
+                error = (
+                    "The ansible-playbook process ended before it connected to the debug adapter, check the "
+                    "terminal output for errors. Ensure each launch argument is a separate entry in args."
+                )
+
+        except Exception as e:
+            log.exception("Failed waiting for the launched process to connect")
+            error = error or f"Failed waiting for the ansible-playbook process to connect: {e}"
+
+        with self._send_lock:
+            # stop() takes the launch if the client disconnected while waiting.
+            is_current = self._launch is details
+            if is_current:
+                self._launch = None
+                if not error:
+                    self._debuggee = details.debuggee
+
+        details.launch_queue.stop()
+        if not is_current:
+            log.debug("Launch was stopped while waiting for the debuggee")
+            details.debuggee.stop()
+            return
+
+        if error:
+            if details.pid is None:
+                # The script removes itself when run but it never started.
+                pathlib.Path(details.launch_file).unlink(missing_ok=True)
+
+            details.debuggee.stop()
             self.send_to_client(
                 dap.ErrorResponse(
                     command=details.request.command,
                     request_seq=details.request.seq,
-                    message=(
-                        "The ansible-playbook process ended before it connected to the debug adapter, check the "
-                        "terminal output for errors. Ensure each launch argument is a separate entry in args."
-                    ),
+                    message=error,
                 )
             )
             self.stop()
 
         else:
             log.debug("Ansible process is connected to debug adapter")
-            details.launch_queue.stop()
-            self._launch_queue = None
-
             self.send_to_client(dap.LaunchResponse(request_seq=details.request.seq))
             details.debuggee.send(
                 dap.OutputEvent(
@@ -689,3 +830,36 @@ rm -f "$0"
                     data=self._debug_configuration(details.arguments.path_mappings).to_json(),
                 )
             )
+
+    def _terminate_launch(
+        self,
+        details: _RunInTerminalDetails,
+    ) -> None:
+        """Stops a launch that is waiting for the debuggee to connect."""
+        details.cancel_message = "The launch was stopped before the ansible-playbook process connected"
+
+        pid = details.pid
+        if pid is not None:
+            try:
+                is_group_leader = os.getpgid(pid) == pid
+            except ProcessLookupError:
+                is_group_leader = False
+
+            if is_group_leader:
+                # A shell running the script in a terminal makes it the leader
+                # of its own process group, the signal also reaches the prefix
+                # and Python processes. The script's EXIT trap then cancels
+                # the wait. Otherwise the group could be the client's, only
+                # the wait is cancelled.
+                log.debug("Sending SIGTERM to launch process group %d", pid)
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                    return
+                except OSError:
+                    log.debug("Failed to signal launch process group %d", pid, exc_info=True)
+
+            else:
+                log.warning("Launch script %d is not a process group leader, it will not be stopped", pid)
+
+        details.debuggee.stop()
+        details.launch_queue.stop()
