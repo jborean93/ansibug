@@ -77,7 +77,6 @@ def test_connection_all_data() -> None:
             "title": "Debug Title",
             "cwd": "",
             "args": ["python", "-m", "ansible"],
-            "env": {},
         },
     }
 

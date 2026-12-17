@@ -55,3 +55,31 @@ def test_launch_unknown_console() -> None:
                 "console": "invalid",
             }
         )
+
+
+@pytest.mark.parametrize(
+    ["value", "expected"],
+    [
+        (None, []),
+        ([], []),
+        (["alai", "run", "--"], ["alai", "run", "--"]),
+    ],
+)
+def test_launch_prefix(
+    value: list[str] | None,
+    expected: list[str],
+) -> None:
+    args: dict[str, object] = {"playbook": "main.yml"}
+    if value is not None:
+        args["launchPrefix"] = value
+
+    actual = da.LaunchArguments.from_json(args)
+    assert actual.launch_prefix == expected
+
+
+@pytest.mark.parametrize("value", ["alai run", ["alai", 1], {"a": "b"}])
+def test_launch_prefix_invalid(
+    value: object,
+) -> None:
+    with pytest.raises(ValueError, match="Expected launchPrefix to be a list of strings but got"):
+        da.LaunchArguments.from_json({"playbook": "main.yml", "launchPrefix": value})

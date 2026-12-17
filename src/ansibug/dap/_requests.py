@@ -328,7 +328,7 @@ class RunInTerminalRequest(
         args: List of arguments, including the executable, to run the command
             with.
         env: Optional environment key-value pairs that are added to or removed
-            from the default environment.
+            from the default environment. Omitted from the request if None.
     """
 
     command = Command.RUN_IN_TERMINAL
@@ -337,7 +337,7 @@ class RunInTerminalRequest(
     title: str | None = None
     cwd: str = ""
     args: list[str] = dataclasses.field(default_factory=list)
-    env: dict[str, str | None] = dataclasses.field(default_factory=dict)
+    env: dict[str, str | None] | None = None
 
 
 @dataclasses.dataclass
